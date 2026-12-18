@@ -3,6 +3,7 @@ package eu.starsong.ghidra.util;
 import ghidra.program.model.listing.Program;
 import ghidra.util.Msg;
 import javax.swing.SwingUtilities;
+import java.lang.reflect.InvocationTargetException;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.ExecutorService;
@@ -76,6 +77,17 @@ public class TransactionHelper {
             Future<?> future = edtExecutor.submit(() -> {
                 try {
                     SwingUtilities.invokeAndWait(edtTask);
+                } catch (InvocationTargetException e) {
+                    // invokeAndWait wraps exceptions thrown by the EDT task. Keep the
+                    // actual transaction failure so callers can report a useful error.
+                    Throwable cause = e.getCause();
+                    if (cause instanceof Exception) {
+                        exception.set((Exception) cause);
+                    } else if (cause != null) {
+                        exception.set(new RuntimeException(cause));
+                    } else {
+                        exception.set(e);
+                    }
                 } catch (Exception e) {
                     exception.set(e);
                 }

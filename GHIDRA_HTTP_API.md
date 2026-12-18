@@ -350,6 +350,7 @@ Represents functions within the current program.
   ```
 - **`GET /functions/{address}/variables`**: List local variables defined within the function. Supports searching by name.
 - **`PATCH /functions/{address}/variables/{variable_name}`**: Modify a local variable (rename, change type). Requires `name` and/or `type` in the payload.
+- **`DELETE /functions/{address}/variables/{variable_name}`**: Delete a database-backed function variable. Optional query params: `kind=local|parameter|any` and `storage=<storage string>`.
 
 ### 5. Symbols & Labels
 

@@ -16,9 +16,12 @@ import ghidra.app.decompiler.DecompileResults;
 import ghidra.framework.plugintool.PluginTool;
 import ghidra.program.model.address.Address;
 import ghidra.program.model.address.AddressFactory;
+import ghidra.program.model.data.DataType;
 import ghidra.program.model.listing.Function;
 import ghidra.program.model.listing.Parameter;
+import ghidra.program.model.listing.ParameterImpl;
 import ghidra.program.model.listing.Program;
+import ghidra.program.model.listing.Variable;
 import ghidra.program.model.pcode.HighFunction;
 import ghidra.program.model.pcode.HighFunctionDBUtil;
 import ghidra.program.model.pcode.HighSymbol;
@@ -485,8 +488,56 @@ public class FunctionEndpoints extends AbstractEndpoint {
      * Handle DELETE requests to delete a function using the RESTful endpoint
      */
     private void handleDeleteFunctionRESTful(HttpExchange exchange, Function function) throws IOException {
-        // Placeholder for function deletion
-        sendErrorResponse(exchange, 501, "Function deletion not implemented", "NOT_IMPLEMENTED");
+        Program program = getCurrentProgram();
+        if (program == null) {
+            sendErrorResponse(exchange, 400, "No program is currently loaded", "NO_PROGRAM_LOADED");
+            return;
+        }
+
+        if (function == null) {
+            sendErrorResponse(exchange, 404, "Function not found", "FUNCTION_NOT_FOUND");
+            return;
+        }
+
+        String functionName = function.getName();
+        Address entryPoint = function.getEntryPoint();
+        String entryPointStr = entryPoint.toString();
+
+        try {
+            Boolean deleted = TransactionHelper.executeInTransaction(program,
+                "Delete function " + functionName + " at " + entryPointStr,
+                () -> program.getFunctionManager().removeFunction(entryPoint));
+
+            if (!Boolean.TRUE.equals(deleted)) {
+                sendErrorResponse(exchange, 400,
+                    "Failed to delete function at address: " + entryPointStr,
+                    "DELETE_FAILED");
+                return;
+            }
+
+            DecompilerCache cache = getDecompilerCache();
+            if (cache != null) {
+                cache.invalidate(entryPoint);
+            }
+
+            Map<String, Object> result = new HashMap<>();
+            result.put("deleted", true);
+            result.put("name", functionName);
+            result.put("address", entryPointStr);
+
+            ResponseBuilder builder = new ResponseBuilder(exchange, port)
+                .success(true)
+                .result(result);
+
+            builder.addLink("functions", "/functions");
+            builder.addLink("program", "/program");
+
+            sendJsonResponse(exchange, builder.build(), 200);
+        } catch (Exception e) {
+            sendErrorResponse(exchange, 400,
+                "Failed to delete function: " + e.getMessage(),
+                "DELETE_FAILED");
+        }
     }
     
     /**
@@ -869,6 +920,8 @@ public class FunctionEndpoints extends AbstractEndpoint {
             String variableName = resource.substring("variables/".length());
             if ("PATCH".equals(exchange.getRequestMethod())) {
                 handleUpdateVariable(exchange, function, variableName);
+            } else if ("DELETE".equals(exchange.getRequestMethod())) {
+                handleDeleteVariable(exchange, function, variableName);
             } else {
                 sendErrorResponse(exchange, 405, "Method not allowed for variable operations", "METHOD_NOT_ALLOWED");
             }
@@ -1018,8 +1071,13 @@ public class FunctionEndpoints extends AbstractEndpoint {
      * Handle DELETE requests to delete a function
      */
     private void handleDeleteFunction(HttpExchange exchange, String functionName) throws IOException {
-        // This is a placeholder - actual implementation would delete the function
-        sendErrorResponse(exchange, 501, "Function deletion not implemented", "NOT_IMPLEMENTED");
+        Function function = findFunctionByName(functionName);
+        if (function == null) {
+            sendErrorResponse(exchange, 404, "Function not found: " + functionName, "FUNCTION_NOT_FOUND");
+            return;
+        }
+
+        handleDeleteFunctionRESTful(exchange, function);
     }
 
     /**
@@ -1387,6 +1445,21 @@ public class FunctionEndpoints extends AbstractEndpoint {
                 variables = GhidraUtil.getFunctionVariables(function);
             }
             
+            List<Map<String, Object>> parameters = new ArrayList<>();
+            List<Map<String, Object>> localVariables = new ArrayList<>();
+            for (Map<String, Object> variable : variables) {
+                if (!variable.containsKey("dataType") && variable.containsKey("type")) {
+                    variable.put("dataType", variable.get("type"));
+                }
+
+                Object isParameter = variable.get("isParameter");
+                if (Boolean.TRUE.equals(isParameter)) {
+                    parameters.add(variable);
+                } else {
+                    localVariables.add(variable);
+                }
+            }
+
             Map<String, Object> functionInfo = new HashMap<>();
             functionInfo.put("address", function.getEntryPoint().toString());
             functionInfo.put("name", function.getName());
@@ -1399,7 +1472,10 @@ public class FunctionEndpoints extends AbstractEndpoint {
             
             Map<String, Object> result = new HashMap<>();
             result.put("function", functionInfo);
+            result.put("functionName", function.getName());
             result.put("variables", variables);
+            result.put("parameters", parameters);
+            result.put("localVariables", localVariables);
             
             // Update to use the correct paths
             String functionPath = "/functions/" + function.getEntryPoint().toString();
@@ -1421,7 +1497,17 @@ public class FunctionEndpoints extends AbstractEndpoint {
             String path = exchange.getRequestURI().getPath();
             if (path.contains("/variables/")) {
                 String variableName = path.substring(path.lastIndexOf('/') + 1);
+                variableName = URLDecoder.decode(variableName, StandardCharsets.UTF_8);
                 handleUpdateVariable(exchange, function, variableName);
+            } else {
+                sendErrorResponse(exchange, 400, "Missing variable name", "MISSING_PARAMETER");
+            }
+        } else if ("DELETE".equals(exchange.getRequestMethod())) {
+            String path = exchange.getRequestURI().getPath();
+            if (path.contains("/variables/")) {
+                String variableName = path.substring(path.lastIndexOf('/') + 1);
+                variableName = URLDecoder.decode(variableName, StandardCharsets.UTF_8);
+                handleDeleteVariable(exchange, function, variableName);
             } else {
                 sendErrorResponse(exchange, 400, "Missing variable name", "MISSING_PARAMETER");
             }
@@ -1439,8 +1525,13 @@ public class FunctionEndpoints extends AbstractEndpoint {
             Map<String, String> params = parseJsonPostParams(exchange);
             String newName = params.get("name");
             String newDataType = params.get("data_type");
+            if (newDataType == null) {
+                newDataType = params.get("type");
+            }
+            boolean hasNewName = newName != null && !newName.trim().isEmpty();
+            boolean hasNewDataType = newDataType != null && !newDataType.trim().isEmpty();
             
-            if (newName == null && newDataType == null) {
+            if (!hasNewName && !hasNewDataType) {
                 sendErrorResponse(exchange, 400, "Missing update parameters - name or data_type required", "MISSING_PARAMETER");
                 return;
             }
@@ -1451,6 +1542,17 @@ public class FunctionEndpoints extends AbstractEndpoint {
                 sendErrorResponse(exchange, 400, "No program loaded", "NO_PROGRAM_LOADED");
                 return;
             }
+
+            DataType resolvedDataType = null;
+            if (hasNewDataType) {
+                resolvedDataType = GhidraUtil.resolveDataType(program, newDataType);
+                if (resolvedDataType == null) {
+                    sendErrorResponse(exchange, 400, "Unable to resolve data type: " + newDataType, "INVALID_DATA_TYPE");
+                    return;
+                }
+            }
+            final DataType variableDataType = resolvedDataType;
+            final String requestedName = hasNewName ? newName.trim() : null;
             
             // Get DecompileResults — prefer cache
             DecompilerCache cache = getDecompilerCache();
@@ -1467,30 +1569,33 @@ public class FunctionEndpoints extends AbstractEndpoint {
                 }
             }
 
-            if (decompResults == null || !decompResults.decompileCompleted()) {
-                sendErrorResponse(exchange, 500, "Decompilation failed for " + function.getName(), "DECOMPILE_FAILED");
-                return;
-            }
+            HighFunction highFunc =
+                (decompResults != null && decompResults.decompileCompleted()) ? decompResults.getHighFunction() : null;
+            final HighFunction variableHighFunc = highFunc;
 
-            HighFunction highFunc = decompResults.getHighFunction();
-            if (highFunc == null) {
-                sendErrorResponse(exchange, 500, "No high function available", "DECOMPILE_FAILED");
-                return;
-            }
-
-            boolean success = TransactionHelper.executeInTransaction(program, "Update variable " + variableName + " in " + function.getName(), () -> {
+            String updateSource = TransactionHelper.executeInTransaction(program, "Update variable " + variableName + " in " + function.getName(), () -> {
                 try {
-                    for (Iterator<HighSymbol> symbolIter = highFunc.getLocalSymbolMap().getSymbols(); symbolIter.hasNext();) {
-                        HighSymbol symbol = symbolIter.next();
-                        if (symbol.getName().equals(variableName)) {
-                            HighFunctionDBUtil.updateDBVariable(symbol, newName, null, SourceType.USER_DEFINED);
-                            return true;
+                    if (variableHighFunc != null) {
+                        for (Iterator<HighSymbol> symbolIter = variableHighFunc.getLocalSymbolMap().getSymbols(); symbolIter.hasNext();) {
+                            HighSymbol symbol = symbolIter.next();
+                            if (symbol.getName().equals(variableName)) {
+                                try {
+                                    String updatedName = requestedName != null ? requestedName : symbol.getName();
+                                    HighFunctionDBUtil.updateDBVariable(symbol, updatedName, variableDataType, SourceType.USER_DEFINED);
+                                    return "decompiler";
+                                } catch (Exception e) {
+                                    Msg.warn(this, "Decompiler variable update failed for " + variableName +
+                                        "; trying database variable fallback", e);
+                                    break;
+                                }
+                            }
                         }
                     }
-                    return false;
+
+                    return updateDatabaseVariable(function, variableName, requestedName, variableDataType);
                 } catch (Exception e) {
                     Msg.error(this, "Error updating variable: " + e.getMessage(), e);
-                    return false;
+                    return null;
                 }
             });
 
@@ -1499,13 +1604,17 @@ public class FunctionEndpoints extends AbstractEndpoint {
                 cache.invalidate(function.getEntryPoint());
             }
             
-            if (success) {
+            if (updateSource != null) {
                 // Create a successful response
                 Map<String, Object> result = new HashMap<>();
-                result.put("name", newName != null ? newName : variableName);
+                result.put("name", requestedName != null ? requestedName : variableName);
+                if (variableDataType != null) {
+                    result.put("data_type", variableDataType.getDisplayName());
+                }
                 result.put("function", function.getName());
                 result.put("address", function.getEntryPoint().toString());
-                result.put("message", "Variable renamed successfully");
+                result.put("source", updateSource);
+                result.put("message", "Variable updated successfully");
                 
                 ResponseBuilder builder = new ResponseBuilder(exchange, port)
                     .success(true)
@@ -1518,6 +1627,178 @@ public class FunctionEndpoints extends AbstractEndpoint {
         } catch (Exception e) {
             sendErrorResponse(exchange, 500, "Error processing variable update request: " + e.getMessage(), "INTERNAL_ERROR");
         }
+    }
+
+    /**
+     * Handle requests to delete a database-backed function variable.
+     */
+    private void handleDeleteVariable(HttpExchange exchange, Function function, String variableName) throws IOException {
+        try {
+            Program program = getCurrentProgram();
+            if (program == null) {
+                sendErrorResponse(exchange, 400, "No program loaded", "NO_PROGRAM_LOADED");
+                return;
+            }
+
+            Map<String, String> params = parseQueryParams(exchange);
+            String kind = params.getOrDefault("kind", "local").trim().toLowerCase();
+            String storage = params.get("storage");
+            if (!kind.equals("local") && !kind.equals("parameter") && !kind.equals("any")) {
+                sendErrorResponse(exchange, 400, "Invalid variable kind: " + kind, "INVALID_PARAMETER");
+                return;
+            }
+
+            final String requestedKind = kind;
+            final String requestedStorage = storage == null || storage.trim().isEmpty() ? null : storage.trim();
+
+            String deleteSource = TransactionHelper.executeInTransaction(program,
+                "Delete variable " + variableName + " in " + function.getName(), () -> {
+                    try {
+                        return deleteDatabaseVariable(function, variableName, requestedKind, requestedStorage);
+                    } catch (Exception e) {
+                        Msg.error(this, "Error deleting variable: " + e.getMessage(), e);
+                        return null;
+                    }
+                });
+
+            DecompilerCache cache = getDecompilerCache();
+            if (cache != null) {
+                cache.invalidate(function.getEntryPoint());
+            }
+
+            if (deleteSource != null) {
+                Map<String, Object> result = new HashMap<>();
+                result.put("name", variableName);
+                result.put("function", function.getName());
+                result.put("address", function.getEntryPoint().toString());
+                result.put("kind", requestedKind);
+                if (requestedStorage != null) {
+                    result.put("storage", requestedStorage);
+                }
+                result.put("source", deleteSource);
+                result.put("message", "Variable deleted successfully");
+
+                ResponseBuilder builder = new ResponseBuilder(exchange, port)
+                    .success(true)
+                    .result(result);
+
+                sendJsonResponse(exchange, builder.build(), 200);
+            } else {
+                sendErrorResponse(exchange, 404,
+                    "Database-backed variable not found: variables/" + variableName,
+                    "RESOURCE_NOT_FOUND");
+            }
+        } catch (Exception e) {
+            sendErrorResponse(exchange, 500,
+                "Error processing variable delete request: " + e.getMessage(),
+                "INTERNAL_ERROR");
+        }
+    }
+
+    private String deleteDatabaseVariable(Function function, String variableName, String kind, String storage)
+            throws Exception {
+
+        if (kind.equals("parameter") || kind.equals("any")) {
+            for (int i = 0; i < function.getParameterCount(); i++) {
+                Parameter parameter = function.getParameter(i);
+                if (matchesVariable(parameter, variableName, storage)) {
+                    function.removeParameter(i);
+                    return "database-parameter";
+                }
+            }
+        }
+
+        if (kind.equals("local") || kind.equals("any")) {
+            for (Variable variable : function.getAllVariables()) {
+                if (variable instanceof Parameter) {
+                    continue;
+                }
+                if (matchesVariable(variable, variableName, storage)) {
+                    function.removeVariable(variable);
+                    return "database-local";
+                }
+            }
+        }
+
+        return null;
+    }
+
+    private boolean matchesVariable(Variable variable, String variableName, String storage) {
+        if (!variable.getName().equals(variableName)) {
+            return false;
+        }
+        return storage == null || variable.getVariableStorage().toString().equals(storage);
+    }
+
+    private String updateDatabaseVariable(Function function, String variableName, String requestedName,
+            DataType variableDataType) throws Exception {
+
+        for (Parameter parameter : function.getParameters()) {
+            if (parameter.getName().equals(variableName)) {
+                try {
+                    updateListingVariable(parameter, requestedName, variableDataType);
+                } catch (Exception e) {
+                    Msg.warn(this, "Direct parameter update failed for " + variableName +
+                        "; rebuilding function parameters", e);
+                    updateFunctionParameter(function, variableName, requestedName, variableDataType);
+                }
+                return "database-parameter";
+            }
+        }
+
+        for (Variable variable : function.getAllVariables()) {
+            if (variable instanceof Parameter) {
+                continue;
+            }
+            if (variable.getName().equals(variableName)) {
+                updateListingVariable(variable, requestedName, variableDataType);
+                return "database-local";
+            }
+        }
+
+        return null;
+    }
+
+    private void updateListingVariable(Variable variable, String requestedName, DataType variableDataType)
+            throws Exception {
+        if (variableDataType != null) {
+            variable.setDataType(variableDataType, SourceType.USER_DEFINED);
+        }
+        if (requestedName != null && !requestedName.equals(variable.getName())) {
+            variable.setName(requestedName, SourceType.USER_DEFINED);
+        }
+    }
+
+    private void updateFunctionParameter(Function function, String variableName, String requestedName,
+            DataType variableDataType) throws Exception {
+
+        List<Parameter> updatedParameters = new ArrayList<>();
+        Program program = function.getProgram();
+
+        for (int i = 0; i < function.getParameterCount(); i++) {
+            Parameter parameter = function.getParameter(i);
+            String parameterName = parameter.getName().equals(variableName) && requestedName != null ?
+                requestedName : parameter.getName();
+            DataType parameterType = parameter.getName().equals(variableName) && variableDataType != null ?
+                variableDataType : parameter.getDataType();
+
+            try {
+                updatedParameters.add(new ParameterImpl(
+                    parameterName, parameterType, parameter.getVariableStorage(), program, SourceType.USER_DEFINED));
+            } catch (Exception e) {
+                Msg.warn(this, "Could not preserve storage for parameter " + parameter.getName() +
+                    "; using dynamic storage", e);
+                updatedParameters.add(new ParameterImpl(parameterName, parameterType, program, SourceType.USER_DEFINED));
+            }
+        }
+
+        function.updateFunction(
+            function.getCallingConventionName(),
+            function.getReturn(),
+            updatedParameters,
+            Function.FunctionUpdateType.CUSTOM_STORAGE,
+            true,
+            SourceType.USER_DEFINED);
     }
 
     /**

@@ -30,7 +30,7 @@ GhydraMCP consists of two main components:
 
 ### Prerequisites
 
-- Java 21 (required for plugin development)
+- JDK 25 (required by Ghidra 12.2 and for plugin development)
 - Maven 3.8+
 - Python 3.11+
 - Ghidra (latest stable version recommended)
@@ -43,8 +43,12 @@ git clone https://github.com/starsong-consulting/GhydraMCP.git
 cd GhydraMCP
 
 # Build the project
+export JAVA_HOME="$(/usr/libexec/java_home -v 25)"  # macOS; use your JDK 25 path on other platforms
+export GHIDRA_HOME="/path/to/ghidra_12.2_PUBLIC"
 mvn clean package
 ```
+
+`GHIDRA_HOME` must point to the extracted Ghidra 12.2 installation root (the directory containing `Ghidra/`). The build uses its API JARs.
 
 This creates:
 - `target/GhydraMCP-[version].zip` - The Ghidra plugin only

@@ -621,6 +621,33 @@ def update_variable(ctx, address, variable_name, new_name, new_data_type):
         ctx.exit(1)
 
 
+@functions.command('delete-variable')
+@click.option('--address', '-a', required=True, help='Function address (hex)')
+@click.option('--variable-name', required=True, help='Existing variable name')
+@click.option('--kind', default='local', type=click.Choice(['local', 'parameter', 'any']),
+              show_default=True, help='Variable kind to delete')
+@click.option('--storage', help='Optional storage string to disambiguate duplicate names')
+@click.pass_context
+def delete_variable(ctx, address, variable_name, kind, storage):
+    """Delete a database-backed variable from a function."""
+    client = ctx.obj['client']
+    formatter = ctx.obj['formatter']
+
+    try:
+        endpoint = f'functions/{validate_address(address)}/variables/{quote(variable_name)}?kind={quote(kind)}'
+        if storage:
+            endpoint += f'&storage={quote(storage)}'
+
+        response = client.delete(endpoint)
+        output = formatter.format_simple_result(response)
+        click.echo(output)
+
+    except GhidraError as e:
+        error_output = formatter.format_error(e)
+        rich_echo(error_output, err=True)
+        ctx.exit(1)
+
+
 @functions.command('set-comment')
 @click.option('--address', '-a', required=True, help='Function address (hex)')
 @click.option('--comment', required=True, help='Comment text (empty string removes comment)')

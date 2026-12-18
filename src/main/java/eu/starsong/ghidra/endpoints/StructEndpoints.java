@@ -11,7 +11,6 @@ import ghidra.framework.plugintool.PluginTool;
 import ghidra.program.model.data.*;
 import ghidra.program.model.listing.Program;
 import ghidra.util.Msg;
-import ghidra.util.exception.DuplicateNameException;
 
 import java.io.IOException;
 import java.net.URLDecoder;
@@ -182,6 +181,7 @@ public class StructEndpoints extends AbstractEndpoint {
                     } else {
                         // /structs/{name}/fields/{fieldId}
                         if ("PATCH".equals(method)) {
+                            Msg.info(StructEndpoints.class, "PATCH! struct: " + structName + ", field: " + subId);
                             Map<String, String> params = parseJsonPostParams(exchange);
                             params.put("struct", structName);
 
@@ -471,6 +471,7 @@ public class StructEndpoints extends AbstractEndpoint {
                 sendErrorResponse(exchange, 400, "Missing required parameter: fieldType", "MISSING_PARAMETERS");
                 return;
             }
+            Msg.debug(StructEndpoints.class, "fieldType: '" + fieldType + "'");
 
             Program program = getCurrentProgram();
             if (program == null) {
@@ -579,7 +580,11 @@ public class StructEndpoints extends AbstractEndpoint {
             String newName = params.containsKey("newName") ? params.get("newName") : params.get("name");
             String newType = params.containsKey("newType") ? params.get("newType") : params.get("type");
             String newComment = params.containsKey("newComment") ? params.get("newComment") : params.get("comment");
+            boolean replaceRange = parseBooleanParam(params.get("replaceRange")) ||
+                                   parseBooleanParam(params.get("clearRange")) ||
+                                   parseBooleanParam(params.get("clearOverlaps"));
 
+            Msg.debug(StructEndpoints.class, "newType: '" + newType + "'");
             if (structName == null || structName.isEmpty()) {
                 sendErrorResponse(exchange, 400, "Missing required parameter: struct", "MISSING_PARAMETERS");
                 return;
@@ -695,21 +700,27 @@ public class StructEndpoints extends AbstractEndpoint {
                     DataTypeComponent updatedComponent = component;
 
                     if (hasTypeUpdate) {
-                        int replacementLength = getValidatedReplacementLength(struct, componentOffset, component, updatedType);
+                        int replacementLength;
+                        if (replaceRange) {
+                            replacementLength = getValidatedReplacementLengthForRange(struct, componentOffset, updatedType);
+                            clearDefinedComponentsInRange(struct, componentOffset, componentOffset + replacementLength, resultMap);
+                        } else {
+                            replacementLength = getValidatedReplacementLength(struct, componentOffset, component, updatedType);
+                        }
                         updatedComponent = struct.replaceAtOffset(componentOffset, updatedType, replacementLength, updatedName, updatedComment);
                         if (updatedComponent == null) {
                             throw new Exception("Failed to replace field at offset " + componentOffset);
                         }
                     } else {
-                        if (hasNameUpdate && !Objects.equals(updatedName, originalName)) {
-                            try {
-                                updatedComponent.setFieldName(updatedName);
-                            } catch (DuplicateNameException e) {
-                                throw new Exception("Field name already exists in struct: " + updatedName, e);
+                        if ((hasNameUpdate && !Objects.equals(updatedName, originalName)) || hasCommentUpdate) {
+                            // DataTypeComponent is a view of a Structure component and does
+                            // not expose setFieldName in all supported Ghidra versions. Apply
+                            // metadata changes through the owning Structure instead.
+                            updatedComponent = struct.replaceAtOffset(componentOffset, originalType,
+                                component.getLength(), updatedName, updatedComment);
+                            if (updatedComponent == null) {
+                                throw new Exception("Failed to update field metadata at offset " + componentOffset);
                             }
-                        }
-                        if (hasCommentUpdate) {
-                            updatedComponent.setComment(updatedComment);
                         }
                     }
 
@@ -895,6 +906,52 @@ public class StructEndpoints extends AbstractEndpoint {
         int structLength = struct.getLength();
         int endOffset = (nextDefined != null) ? nextDefined.getOffset() : structLength;
         return Math.max(0, endOffset - componentOffset);
+    }
+
+    private boolean parseBooleanParam(String value) {
+        if (value == null) {
+            return false;
+        }
+        String normalized = value.trim().toLowerCase(Locale.ROOT);
+        return normalized.equals("true") || normalized.equals("1") ||
+               normalized.equals("yes") || normalized.equals("y");
+    }
+
+    private int getValidatedReplacementLengthForRange(Structure struct, int componentOffset, DataType updatedType) throws Exception {
+        int requestedLength = updatedType.getLength();
+        if (requestedLength <= 0) {
+            throw new Exception("Field type '" + updatedType.getName() + "' has unsupported size: " + requestedLength);
+        }
+
+        int structLength = struct.getLength();
+        if (componentOffset + requestedLength > structLength) {
+            throw new Exception("Field type '" + updatedType.getName() + "' (" + requestedLength +
+                               " bytes) exceeds struct length " + structLength +
+                               " at offset " + componentOffset);
+        }
+        return requestedLength;
+    }
+
+    private void clearDefinedComponentsInRange(Structure struct, int startOffset, int endOffset, Map<String, Object> resultMap) {
+        List<Map<String, Object>> clearedFields = new ArrayList<>();
+        DataTypeComponent overlap = struct.getDefinedComponentAtOrAfterOffset(startOffset);
+
+        while (overlap != null && overlap.getOffset() < endOffset) {
+            int overlapOffset = overlap.getOffset();
+            int overlapLength = Math.max(1, overlap.getLength());
+
+            Map<String, Object> fieldInfo = new HashMap<>();
+            fieldInfo.put("offset", overlapOffset);
+            fieldInfo.put("length", overlap.getLength());
+            fieldInfo.put("name", overlap.getFieldName() != null ? overlap.getFieldName() : "");
+            fieldInfo.put("type", overlap.getDataType().getName());
+            clearedFields.add(fieldInfo);
+
+            struct.clearComponent(overlap.getOrdinal());
+            overlap = struct.getDefinedComponentAtOrAfterOffset(overlapOffset + overlapLength);
+        }
+
+        resultMap.put("clearedFields", clearedFields);
     }
 
 }

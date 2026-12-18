@@ -214,6 +214,7 @@ GhydraMCP v2.2.0 organizes tools into logical namespaces for better discoverabil
 - `functions_delete`: Delete a function (params: name or address, port [optional])
 - `functions_get_variables`: Get function variables (params: name or address, port [optional])
 - `functions_update_variable`: Update a function variable (params: address, variable_name, new_name [optional], new_data_type [optional], port [optional])
+- `functions_delete_variable`: Delete a database-backed function variable (params: address, variable_name, kind [optional: local|parameter|any], storage [optional], port [optional])
 - `functions_set_comment`: Set function comment (params: address, comment, port [optional])
 
 **Data Manipulation** (`data_*`):
@@ -262,6 +263,7 @@ GhydraMCP v2.2.0 organizes tools into logical namespaces for better discoverabil
 - `datatypes_search`: Search data types by name (params: name, offset, limit, port [optional])
 - `datatypes_create_struct`: Create struct datatype (params: name, category [optional], fields_json [optional], port [optional]); supports JSON field definitions
 - `datatypes_create_enum`: Create enum datatype (params: name, size [optional], category [optional], values_json [optional], port [optional]); supports JSON value definitions
+- `datatypes_update_enum_value`: Add or update an enum value (params: enum_name, value_name [optional], new_name [optional], value, replace [optional], port [optional])
 - `datatypes_create_union`: Create union datatype (params: name, category [optional], fields_json [optional], port [optional]); supports JSON field definitions
 
 **Comment Management** (`comments_*`):

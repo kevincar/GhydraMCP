@@ -16,6 +16,7 @@ import ghidra.program.model.listing.Parameter;
 import ghidra.program.model.listing.ParameterImpl;
 import ghidra.program.model.listing.Program;
 import ghidra.program.model.listing.Variable;
+import ghidra.program.model.lang.PrototypeModel;
 import ghidra.program.model.symbol.SourceType;
 import ghidra.program.model.pcode.HighFunction;
 import ghidra.program.model.pcode.HighVariable;
@@ -40,6 +41,10 @@ public class GhidraUtil {
     private static final int DEFAULT_DECOMPILATION_TIMEOUT_SECONDS =
         Integer.getInteger("ghidra.mcp.decompile.timeout", 1200);
     private static final Pattern ARRAY_TYPE_PATTERN = Pattern.compile("^(.*)\\[(\\d+)\\]$");
+    private static final Pattern CALLING_CONVENTION_PATTERN =
+        Pattern.compile("(?i)(^|\\s)(__[a-z][a-z0-9_]*|cdecl|stdcall|thiscall|fastcall|pascal|vectorcall)(?=\\s|$)");
+    private static final Pattern SAFE_FUNCTION_NAME_PATTERN =
+        Pattern.compile("[^A-Za-z0-9_]");
 
     /**
      * Parse an integer from a string, or return defaultValue if null/invalid.
@@ -92,6 +97,8 @@ public class GhidraUtil {
             return null;
         }
 
+        Msg.debug(GhidraUtil.class, "dataTypeName: '" + dataTypeName + "'");
+
         String normalizedName = dataTypeName.trim();
         if (normalizedName.isEmpty()) {
             return null;
@@ -124,9 +131,23 @@ public class GhidraUtil {
             }
         }
 
+        // Parse C-style pointer suffixes, e.g. Foo *, Foo*, char **.
+        int pointerDepth = 0;
+        while (baseTypeName.endsWith("*")) {
+            pointerDepth++;
+            baseTypeName = baseTypeName.substring(0, baseTypeName.length() - 1).trim();
+            if (baseTypeName.isEmpty()) {
+                return null;
+            }
+        }
+
         DataType dataType = resolveBaseDataType(program, baseTypeName);
         if (dataType == null) {
             return null;
+        }
+
+        for (int i = 0; i < pointerDepth; i++) {
+            dataType = new ghidra.program.model.data.PointerDataType(dataType, program.getDataTypeManager());
         }
 
         // Wrap base type in array dimensions from inner to outer.
@@ -142,14 +163,17 @@ public class GhidraUtil {
     }
 
     private static DataType resolveBaseDataType(Program program, String dataTypeName) {
+        Msg.debug(GhidraUtil.class, "dataTypeName: '" + dataTypeName + "'");
         DataTypeManager dtm = program.getDataTypeManager();
 
+        String lookupPath = dataTypeName.startsWith("/") ? dataTypeName : "/" + dataTypeName;
+
         // Try direct path lookup
-        DataType dataType = dtm.getDataType("/" + dataTypeName);
+        DataType dataType = dtm.getDataType(lookupPath);
 
         // Try search by name
         if (dataType == null) {
-            dataType = dtm.findDataType("/" + dataTypeName);
+            dataType = dtm.findDataType(lookupPath);
         }
 
         // Prefer exact datatype-name matches defined in this program before parser/built-ins.
@@ -802,6 +826,8 @@ public class GhidraUtil {
         }
         
         try {
+            ParsedFunctionSignature parsedSignature = normalizeFunctionSignature(function, signatureStr);
+
             // Create a function signature parser
             ghidra.app.util.parser.FunctionSignatureParser parser = 
                 new ghidra.app.util.parser.FunctionSignatureParser(
@@ -809,7 +835,7 @@ public class GhidraUtil {
             
             // Parse the signature string
             ghidra.program.model.data.FunctionDefinitionDataType functionDef = 
-                parser.parse(function.getSignature(), signatureStr);
+                parser.parse(function.getSignature(), parsedSignature.parserSignature);
             
             if (functionDef == null) {
                 return false;
@@ -824,40 +850,46 @@ public class GhidraUtil {
                 functionDef.getArguments();
             
             try {
-                // Get return type from the function definition
-                ghidra.program.model.data.DataType returnType = functionDef.getReturnType();
-                
-                // Set the return type
-                function.setReturnType(returnType, sourceType);
-                
-                // Get calling convention if available
-                if (functionDef.getCallingConvention() != null) {
-                    String callingConvention = functionDef.getCallingConvention().getName();
-                    function.setCallingConvention(callingConvention);
-                }
-                
-                // Remove all existing parameters
-                while (function.getParameterCount() > 0) {
-                    function.removeParameter(0);
-                }
-                
-                // Add each parameter
-                if (paramDefs != null) {
-                    for (int i = 0; i < paramDefs.length; i++) {
-                        ghidra.program.model.data.ParameterDefinition paramDef = paramDefs[i];
-                        String name = paramDef.getName();
-                        ghidra.program.model.data.DataType dataType = paramDef.getDataType();
-                        
-                        // Create parameter and then add it
-                        Parameter param = new ParameterImpl(name, dataType, program);
-                        function.addParameter(param, sourceType);
+                String callingConvention = null;
+                if (parsedSignature.callingConvention != null) {
+                    callingConvention = resolveCallingConvention(function, parsedSignature.callingConvention);
+                    if (callingConvention == null) {
+                        return false;
                     }
                 }
-                
+                else if (functionDef.getCallingConvention() != null) {
+                    callingConvention = resolveCallingConvention(function, functionDef.getCallingConvention().getName());
+                    if (callingConvention == null) {
+                        return false;
+                    }
+                }
+                else {
+                    callingConvention = function.getCallingConventionName();
+                }
+
+                ghidra.program.model.listing.ReturnParameterImpl returnParameter =
+                    new ghidra.program.model.listing.ReturnParameterImpl(functionDef.getReturnType(), program);
+
+                List<Parameter> parameters = new ArrayList<>();
+                if (paramDefs != null) {
+                    for (ghidra.program.model.data.ParameterDefinition paramDef : paramDefs) {
+                        parameters.add(new ParameterImpl(paramDef.getName(), paramDef.getDataType(), program));
+                    }
+                }
+
+                function.updateFunction(
+                    callingConvention,
+                    returnParameter,
+                    parameters,
+                    Function.FunctionUpdateType.DYNAMIC_STORAGE_ALL_PARAMS,
+                    true,
+                    sourceType);
+
                 return true;
-            } catch (ghidra.util.exception.InvalidInputException e) {
-                ghidra.util.Msg.error(GhidraUtil.class, 
-                    "Error setting function parameters: " + e.getMessage(), e);
+            } catch (ghidra.util.exception.InvalidInputException |
+                     ghidra.util.exception.DuplicateNameException e) {
+                ghidra.util.Msg.error(GhidraUtil.class,
+                    "Error updating function signature: " + e.getMessage(), e);
                 return false;
             }
         }
@@ -865,6 +897,118 @@ public class GhidraUtil {
             ghidra.util.Msg.error(GhidraUtil.class, 
                 "Error setting function signature: " + e.getMessage(), e);
             return false;
+        }
+    }
+
+    private static ParsedFunctionSignature normalizeFunctionSignature(Function function, String signatureStr) {
+        String signature = signatureStr.trim();
+        while (signature.endsWith(";")) {
+            signature = signature.substring(0, signature.length() - 1).trim();
+        }
+
+        int openParen = signature.indexOf('(');
+        int closeParen = signature.lastIndexOf(')');
+        if (openParen <= 0 || closeParen <= openParen) {
+            return new ParsedFunctionSignature(signature, null);
+        }
+
+        String prefix = signature.substring(0, openParen).trim();
+        String paramsAndSuffix = signature.substring(openParen);
+        String callingConvention = null;
+
+        Matcher matcher = CALLING_CONVENTION_PATTERN.matcher(prefix);
+        StringBuffer cleanedPrefix = new StringBuffer();
+        while (matcher.find()) {
+            callingConvention = canonicalCallingConvention(matcher.group(2));
+            matcher.appendReplacement(cleanedPrefix, matcher.group(1));
+        }
+        matcher.appendTail(cleanedPrefix);
+        prefix = cleanedPrefix.toString().replaceAll("\\s+", " ").trim();
+
+        int functionNameStart = findFunctionNameStart(prefix);
+        if (functionNameStart <= 0) {
+            return new ParsedFunctionSignature(prefix + paramsAndSuffix, callingConvention);
+        }
+
+        String returnType = prefix.substring(0, functionNameStart).trim();
+        if (returnType.isEmpty()) {
+            return new ParsedFunctionSignature(prefix + paramsAndSuffix, callingConvention);
+        }
+
+        String parserFunctionName = makeParserSafeFunctionName(function);
+        String parserSignature = returnType + " " + parserFunctionName + paramsAndSuffix;
+        return new ParsedFunctionSignature(parserSignature, callingConvention);
+    }
+
+    private static int findFunctionNameStart(String prefix) {
+        for (int i = prefix.length() - 1; i >= 0; i--) {
+            if (Character.isWhitespace(prefix.charAt(i))) {
+                return i + 1;
+            }
+        }
+        return -1;
+    }
+
+    private static String makeParserSafeFunctionName(Function function) {
+        String functionName = function.getName();
+        if (functionName == null || functionName.isEmpty()) {
+            functionName = "mcp_signature_target";
+        }
+
+        functionName = SAFE_FUNCTION_NAME_PATTERN.matcher(functionName).replaceAll("_");
+        if (functionName.isEmpty()) {
+            functionName = "mcp_signature_target";
+        }
+        if (Character.isDigit(functionName.charAt(0))) {
+            functionName = "fn_" + functionName;
+        }
+        return functionName;
+    }
+
+    private static String canonicalCallingConvention(String callingConvention) {
+        if (callingConvention == null) {
+            return null;
+        }
+
+        String normalized = callingConvention.trim().toLowerCase(Locale.ROOT);
+        if (normalized.isEmpty()) {
+            return null;
+        }
+        if (!normalized.startsWith("__")) {
+            normalized = "__" + normalized;
+        }
+        return normalized;
+    }
+
+    private static String resolveCallingConvention(Function function, String callingConvention) {
+        if (callingConvention == null || callingConvention.isEmpty()) {
+            return null;
+        }
+
+        String stripped = callingConvention.startsWith("__") ? callingConvention.substring(2) : callingConvention;
+        String[] candidates = new String[] { callingConvention, stripped, "__" + stripped };
+        ghidra.program.model.lang.CompilerSpec compilerSpec = function.getProgram().getCompilerSpec();
+        for (String candidate : candidates) {
+            PrototypeModel model = compilerSpec.matchConvention(candidate);
+            if (model == null) {
+                model = compilerSpec.getCallingConvention(candidate);
+            }
+            if (model != null) {
+                return model.getName();
+            }
+        }
+
+        Msg.error(GhidraUtil.class, "Unsupported calling convention in function signature: " + callingConvention);
+        return null;
+    }
+
+    private static class ParsedFunctionSignature {
+        final String parserSignature;
+        final String callingConvention;
+
+        ParsedFunctionSignature(String parserSignature, String callingConvention) {
+            this.parserSignature = parserSignature;
+            this.callingConvention = callingConvention;
         }
     }
 }

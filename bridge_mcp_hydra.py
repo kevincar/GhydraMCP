@@ -294,9 +294,9 @@ def safe_patch(port: int, endpoint: str, data: dict) -> dict:
     headers = data.pop("headers", None) if isinstance(data, dict) else None
     return _make_request("PATCH", port, endpoint, json_data=data, headers=headers)
 
-def safe_delete(port: int, endpoint: str) -> dict:
+def safe_delete(port: int, endpoint: str, params: dict = None) -> dict:
     """Perform a DELETE request to a specific Ghidra instance"""
-    return _make_request("DELETE", port, endpoint)
+    return _make_request("DELETE", port, endpoint, params=params)
 
 
 # ================= Text Formatters =================
@@ -632,22 +632,45 @@ def format_variables(response: dict, **kwargs) -> str:
         return format_error(response)
 
     result = response.get("result", {})
-    fn_name = result.get("functionName", "???")
-    params = result.get("parameters", [])
-    locals_list = result.get("localVariables", [])
+    function_info = result.get("function") if isinstance(result.get("function"), dict) else {}
+    fn_name = (
+        result.get("functionName")
+        or function_info.get("name")
+        or result.get("name")
+        or "???"
+    )
+
+    variables = result.get("variables", [])
+    params = result.get("parameters")
+    locals_list = result.get("localVariables")
+
+    if variables and (params is None or locals_list is None):
+        params = [v for v in variables if v.get("isParameter")]
+        locals_list = [v for v in variables if not v.get("isParameter")]
+
+    params = params or []
+    locals_list = locals_list or []
 
     lines = [f"Variables for {fn_name}:"]
 
     if params:
         lines.append(f"\nParameters ({len(params)}):")
         for p in params:
-            lines.append(f"  {p.get('dataType', '?'):<20} {p.get('name', '?')}")
+            data_type = p.get("dataType") or p.get("data_type") or p.get("type") or "?"
+            storage = p.get("storage", "")
+            source = p.get("source", "")
+            suffix = " ".join(part for part in [storage, f"[{source}]" if source else ""] if part)
+            lines.append(f"  {data_type:<20} {p.get('name', '?'):<20} {suffix}".rstrip())
 
     if locals_list:
         lines.append(f"\nLocal variables ({len(locals_list)}):")
         for v in locals_list:
-            storage = v.get('storage', '')
-            lines.append(f"  {v.get('dataType', '?'):<20} {v.get('name', '?'):<20} {storage}")
+            data_type = v.get("dataType") or v.get("data_type") or v.get("type") or "?"
+            storage = v.get("storage", "")
+            source = v.get("source", "")
+            pc_addr = v.get("pcAddress") or v.get("pc_address") or ""
+            suffix = " ".join(part for part in [storage, pc_addr, f"[{source}]" if source else ""] if part)
+            lines.append(f"  {data_type:<20} {v.get('name', '?'):<20} {suffix}".rstrip())
 
     if not params and not locals_list:
         lines.append("  (no variables)")
@@ -2546,6 +2569,53 @@ def functions_update_variable(address: str, variable_name: str,
 
 @mcp.tool()
 @text_output
+def functions_delete_variable(address: str, variable_name: str,
+                              kind: str = "local", storage: str = None,
+                              port: int = None) -> dict:
+    """Delete a database-backed variable from a function
+
+    Args:
+        address: Function address in hex format
+        variable_name: Existing variable name
+        kind: Variable kind to delete: local, parameter, or any (default: local)
+        storage: Optional storage string to disambiguate variables with the same name
+        port: Specific Ghidra instance port (optional)
+
+    Returns:
+        dict: Operation result
+    """
+    if not address or not variable_name:
+        return {
+            "success": False,
+            "error": {
+                "code": "MISSING_PARAMETER",
+                "message": "address and variable_name parameters are required"
+            },
+            "timestamp": int(time.time() * 1000)
+        }
+
+    normalized_kind = (kind or "local").strip().lower()
+    if normalized_kind not in ("local", "parameter", "any"):
+        return {
+            "success": False,
+            "error": {
+                "code": "INVALID_PARAMETER",
+                "message": "kind must be one of: local, parameter, any"
+            },
+            "timestamp": int(time.time() * 1000)
+        }
+
+    port = _get_instance_port(port)
+    endpoint = f"functions/{address}/variables/{quote(variable_name)}"
+    params = {"kind": normalized_kind}
+    if storage:
+        params["storage"] = storage
+
+    response = safe_delete(port, endpoint, params=params)
+    return simplify_response(response)
+
+@mcp.tool()
+@text_output
 def functions_get_variables(name: str = None, address: str = None, port: int = None) -> dict:
     """Get variables for a function
     
@@ -3116,7 +3186,7 @@ def structs_add_field(struct_name: str, field_name: str, field_type: str,
 @text_output
 def structs_update_field(struct_name: str, field_name: str = None, field_offset: int = None,
                         new_name: str = None, new_type: str = None, new_comment: str = None,
-                        port: int = None) -> dict:
+                        replace_range: bool = False, port: int = None) -> dict:
     """Update an existing field in a struct (change name, type, or comment)
 
     Args:
@@ -3126,6 +3196,7 @@ def structs_update_field(struct_name: str, field_name: str = None, field_offset:
         new_name: New name for the field (optional)
         new_type: New data type for the field (optional, e.g. "int", "pointer")
         new_comment: New comment for the field (optional)
+        replace_range: Clear existing fields overlapped by new_type before replacing
         port: Specific Ghidra instance port (optional)
 
     Returns:
@@ -3173,6 +3244,8 @@ def structs_update_field(struct_name: str, field_name: str = None, field_offset:
         payload["type"] = new_type
     if new_comment is not None:
         payload["comment"] = new_comment
+    if replace_range:
+        payload["replaceRange"] = True
 
     response = safe_patch(port, f"structs/{quote(struct_name)}/fields/{field_id}", payload)
     return simplify_response(response)
@@ -3856,6 +3929,71 @@ def datatypes_search(name: str, offset: int = 0, limit: int = 100, port: int = N
 
 @mcp.tool()
 @text_output
+def datatypes_delete(name: str, port: int = None) -> dict:
+    """Delete a data type by name or full path
+
+    Args:
+        name: Data type name or full category path to delete
+        port: Specific Ghidra instance port (optional)
+
+    Returns:
+        dict: Operation result confirming deletion
+    """
+    if not name:
+        return {
+            "success": False,
+            "error": {
+                "code": "MISSING_PARAMETER",
+                "message": "name parameter is required"
+            },
+            "timestamp": int(time.time() * 1000)
+        }
+
+    port = _get_instance_port(port)
+    response = safe_delete(port, f"datatypes/{quote(name)}")
+    return simplify_response(response)
+
+
+@mcp.tool()
+@text_output
+def datatypes_rename(name: str, new_name: str, port: int = None) -> dict:
+    """Rename a data type by name or full category path
+
+    Args:
+        name: Existing data type name or full category path
+        new_name: New data type name
+        port: Specific Ghidra instance port (optional)
+
+    Returns:
+        dict: Updated datatype info
+    """
+    if not name:
+        return {
+            "success": False,
+            "error": {
+                "code": "MISSING_PARAMETER",
+                "message": "name parameter is required"
+            },
+            "timestamp": int(time.time() * 1000)
+        }
+    if not new_name:
+        return {
+            "success": False,
+            "error": {
+                "code": "MISSING_PARAMETER",
+                "message": "new_name parameter is required"
+            },
+            "timestamp": int(time.time() * 1000)
+        }
+
+    port = _get_instance_port(port)
+    payload = {"name": name, "new_name": new_name}
+    response = safe_post(port, "datatypes/rename", payload)
+    return simplify_response(response)
+
+
+@mcp.tool()
+@text_output
 def datatypes_create_struct(name: str, category: str = "/", fields: list = None,
                             port: int = None) -> dict:
     """Create a struct datatype
@@ -3923,6 +4061,66 @@ def datatypes_create_enum(name: str, size: int = 4, category: str = "/", values:
 
 @mcp.tool()
 @text_output
+def datatypes_update_enum_value(enum_name: str, value_name: str = None, value: int = None,
+                                new_name: str = None, replace: bool = True,
+                                port: int = None) -> dict:
+    """Add or update a value in an existing enum datatype
+
+    Args:
+        enum_name: Enum type name or full category path
+        value_name: Existing enum member name to replace or rename (optional when adding with new_name)
+        value: Numeric enum value to add or set
+        new_name: New enum member name (optional; defaults to value_name)
+        replace: Replace an existing member with the same name or value (default True)
+        port: Specific Ghidra instance port (optional)
+
+    Returns:
+        dict: Updated enum info
+    """
+    if not enum_name:
+        return {
+            "success": False,
+            "error": {
+                "code": "MISSING_PARAMETER",
+                "message": "enum_name parameter is required"
+            },
+            "timestamp": int(time.time() * 1000)
+        }
+    if not value_name and not new_name:
+        return {
+            "success": False,
+            "error": {
+                "code": "MISSING_PARAMETER",
+                "message": "value_name or new_name parameter is required"
+            },
+            "timestamp": int(time.time() * 1000)
+        }
+    if value is None:
+        return {
+            "success": False,
+            "error": {
+                "code": "MISSING_PARAMETER",
+                "message": "value parameter is required"
+            },
+            "timestamp": int(time.time() * 1000)
+        }
+
+    port = _get_instance_port(port)
+    payload = {
+        "enum_name": enum_name,
+        "value": value,
+        "replace": replace
+    }
+    if value_name:
+        payload["value_name"] = value_name
+    if new_name:
+        payload["new_name"] = new_name
+    response = safe_post(port, "datatypes/enum/value", payload)
+    return simplify_response(response)
+
+
+@mcp.tool()
+@text_output
 def datatypes_create_union(name: str, category: str = "/", fields: list = None,
                            port: int = None) -> dict:
     """Create a union datatype
@@ -3951,6 +4149,57 @@ def datatypes_create_union(name: str, category: str = "/", fields: list = None,
     if fields:
         payload["fields"] = fields
     response = safe_post(port, "datatypes/union", payload)
+    return simplify_response(response)
+
+
+@mcp.tool()
+@text_output
+def datatypes_create_function_type(
+    name: str,
+    return_type: str = "void",
+    parameters: list = None,
+    category: str = "/",
+    calling_convention: str = None,
+    varargs: bool = False,
+    port: int = None
+) -> dict:
+    """Create a function definition datatype for function-pointer fields
+
+    Args:
+        name: Function type name, e.g. "ResourceFile_destructor_fn"
+        return_type: Return data type (default: "void")
+        parameters: Optional list of parameter objects with 'name', 'type', and optional 'comment'
+        category: Category path (default: '/')
+        calling_convention: Optional calling convention name, e.g. "__thiscall", "__cdecl", "__stdcall"
+        varargs: Whether the function type has varargs (default: False)
+        port: Specific Ghidra instance port (optional)
+
+    Returns:
+        dict: Created function datatype info. Use "<name> *" as a vtable struct field type.
+    """
+    if not name:
+        return {
+            "success": False,
+            "error": {
+                "code": "MISSING_PARAMETER",
+                "message": "name parameter is required"
+            },
+            "timestamp": int(time.time() * 1000)
+        }
+
+    port = _get_instance_port(port)
+    payload = {
+        "name": name,
+        "return_type": return_type,
+        "category": category,
+        "varargs": varargs,
+    }
+    if parameters:
+        payload["parameters"] = parameters
+    if calling_convention:
+        payload["calling_convention"] = calling_convention
+
+    response = safe_post(port, "datatypes/function", payload)
     return simplify_response(response)
 
 

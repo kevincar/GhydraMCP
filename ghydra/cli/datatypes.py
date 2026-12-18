@@ -140,6 +140,39 @@ def create_enum(ctx, name, size, category, values_json):
         ctx.exit(1)
 
 
+@datatypes.command('update-enum-value')
+@click.option('--enum-name', required=True, help='Enum type name or full category path')
+@click.option('--value-name', help='Existing enum member name to replace or rename')
+@click.option('--new-name', help='New enum member name; defaults to value-name')
+@click.option('--value', required=True, help='Numeric enum value, decimal or hex')
+@click.option('--replace/--no-replace', default=True, help='Replace existing member with same name or value')
+@click.pass_context
+def update_enum_value(ctx, enum_name, value_name, new_name, value, replace):
+    """Add or update a value in an existing enum datatype."""
+    client = ctx.obj['client']
+    formatter = ctx.obj['formatter']
+
+    try:
+        data = {
+            'enum_name': enum_name,
+            'value': value,
+            'replace': replace,
+        }
+        if value_name:
+            data['value_name'] = value_name
+        if new_name:
+            data['new_name'] = new_name
+
+        response = client.post('datatypes/enum/value', json_data=data)
+        output = formatter.format_simple_result(response)
+        click.echo(output)
+
+    except GhidraError as e:
+        error_output = formatter.format_error(e)
+        rich_echo(error_output, err=True)
+        ctx.exit(1)
+
+
 @datatypes.command('create-union')
 @click.option('--name', required=True, help='Union name')
 @click.option('--category', default='/', help='Category path (default: /)')

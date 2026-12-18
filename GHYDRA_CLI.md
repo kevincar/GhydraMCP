@@ -134,6 +134,9 @@ ghydra functions set-signature --name main --signature "int main(int argc, char 
 # Get function variables
 ghydra functions get-variables --name main
 
+# Delete a database-backed local variable
+ghydra functions delete-variable --address 0x401000 --variable-name staleLocal
+
 # Set function comment
 ghydra functions set-comment --address 0x401000 --comment "Main entry point"
 ```
